@@ -15,7 +15,12 @@ function capAtoms = endcapPositions(tubeAtoms, bondDistance, radius)
 %   centered at that end:
 %       z_k   = z_end + s * k * b
 %       rho_k = sqrt(R^2 - (k*b)^2)
-%       n_k   = max(1, round(2*pi*rho_k / b))
+%       n_k = floor(pi / asin(b / (2*rho)))
+%   using the radius rho where that ring meets the previous shell at
+%   distance b. That is the largest count whose chord is still at least b
+%   after the ring relaxes outward. A latitude that cannot hold two atoms
+%   that far apart, or that never gets within 1.25*b of the previous
+%   shell, is dropped.
 %   s is +1 at the high-z end and -1 at the low-z end. Atoms on ring k are
 %   spaced by 2*pi/n_k and odd rings are rotated by half a spacing.
 %
@@ -124,16 +129,22 @@ function [cap, counts] = placeCapRings(rim, bondDistance, radius, direction)
     nRings = floor(radius / bondDistance + 1e-10);
     cap = zeros(0, 3);
     counts = zeros(1, 0);
+    prevRho = radius;
+    prevAxial = 0;
     for k = 1:nRings
         axial = k * bondDistance;
         rho2 = radius ^ 2 - axial ^ 2;
         if rho2 <= 0
             rho = 0;
-            nRing = 1;
         else
             rho = sqrt(rho2);
-            nRing = max(1, round((2 * pi * rho) / bondDistance));
         end
+        nRing = ringAtomCount(rho, axial, prevRho, prevAxial, radius, bondDistance);
+        if nRing < 2
+            continue
+        end
+        prevRho = rho;
+        prevAxial = axial;
         stagger = mod(k, 2) * pi / nRing;
         z = zEnd + direction * axial;
         ring = zeros(nRing, 3);
@@ -145,6 +156,52 @@ function [cap, counts] = placeCapRings(rim, bondDistance, radius, direction)
         end
         cap = [cap; ring]; %#ok<AGROW>
         counts(end + 1) = nRing; %#ok<AGROW>
+    end
+end
+
+function nRing = ringAtomCount(rho, axial, prevRho, prevAxial, radius, bondDistance)
+% Atom count for one cap ring. The ring is pulled toward the previous shell
+% until that link is about b, which increases its radius. n is the largest
+% integer whose chord at that expanded radius is still at least b, so
+% repulsion is not asked to hold an overpacked ring. Return 0 to drop it.
+    rhoCount = rho;
+    gap = hypot(rho - prevRho, axial - prevAxial);
+    % Only retarget rings that start much farther than b from the previous
+    % shell. A modest gap is already near the bond length; moving those
+    % rings and adding atoms crowds the contacts below b.
+    if gap > 1.5 * bondDistance
+        bestGap = gap;
+        for step = 1:40
+            height = axial + (prevAxial - axial) * step / 40;
+            rhoH = sqrt(max(radius ^ 2 - height ^ 2, 0));
+            gapH = hypot(rhoH - prevRho, height - prevAxial);
+            if gapH <= bondDistance
+                rhoCount = rhoH;
+                bestGap = gapH;
+                break
+            end
+            if gapH < bestGap
+                bestGap = gapH;
+                rhoCount = rhoH;
+            end
+        end
+        if bestGap > 1.25 * bondDistance
+            nRing = 0;
+            return
+        end
+    end
+    if rhoCount <= bondDistance / 2
+        nRing = 0;
+        return
+    end
+    ratio = bondDistance / (2 * rhoCount);
+    if ratio >= 1
+        nRing = 0;
+        return
+    end
+    nRing = floor(pi / asin(ratio));
+    if nRing < 2
+        nRing = 0;
     end
 end
 

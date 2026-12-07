@@ -1,0 +1,266 @@
+function capAtoms = endcapPositions(tubeAtoms, bondDistance, radius)
+%ENDCAPPOSITIONS Hemispherical endcap atom positions for a nanotube.
+%   CAPATOMS = ENDCAPPOSITIONS(TUBEATOMS, BONDDISTANCE, RADIUS) builds new
+%   atom positions that close both ends of a z-aligned nanotube cylinder.
+%
+%   TUBEATOMS is an N-by-3 array of cylinder coordinates. BONDDISTANCE and
+%   RADIUS are the carbon-carbon bond length and cylinder radius already
+%   used by the generator, in the same units as TUBEATOMS. RADIUS is the
+%   cylinder radius R = |C_h| / (2*pi), not the diameter.
+%
+%   Ring count (only whole rings that lie on the hemisphere):
+%       nRings = floor(R / b)
+%   Ring k = 1..nRings is a concentric circle, one further bond length out
+%   from the cylinder end along the axis, on the hemisphere of radius R
+%   centered at that end:
+%       z_k   = z_end + s * k * b
+%       rho_k = sqrt(R^2 - (k*b)^2)
+%       n_k   = max(1, round(2*pi*rho_k / b))
+%   s is +1 at the high-z end and -1 at the low-z end. Atoms on ring k are
+%   spaced by 2*pi/n_k and odd rings are rotated by half a spacing.
+%
+%   Those positions are then relaxed to a minimum of the nearest-neighbor
+%   bond-stretch energy. The Lagrangian of the cap is
+%       L = T - V
+%       V = (1/2) * sum_{neighbors} (|r_i - r_j| - b)^2
+%   with cylinder rim atoms held fixed. Relaxation integrates the overdamped
+%   Euler-Lagrange equation gamma*dr/dt = -grad(V) by backtracking gradient
+%   descent (inertia dropped, gamma absorbed into the step length).
+
+    if nargin < 3
+        error('endcapPositions:NotEnoughInputs', ...
+            'Usage: endcapPositions(tubeAtoms, bondDistance, radius).');
+    end
+    tubeAtoms = normalizeCoordinates(tubeAtoms);
+    if ~isscalar(bondDistance) || ~isscalar(radius) || ...
+            ~isfinite(bondDistance) || ~isfinite(radius) || ...
+            bondDistance <= 0 || radius <= 0
+        error('endcapPositions:InvalidGeometry', ...
+            'Bond distance and radius must be positive finite scalars.');
+    end
+
+    capAtoms = zeros(0, 3);
+    for direction = [1, -1]
+        capAtoms = [capAtoms; endcapOneEnd(tubeAtoms, bondDistance, radius, direction)]; %#ok<AGROW>
+    end
+end
+
+function tubeAtoms = normalizeCoordinates(tubeAtoms)
+    if ~isnumeric(tubeAtoms) || ndims(tubeAtoms) ~= 2
+        error('endcapPositions:InvalidCoordinates', ...
+            'Tube atoms must be a numeric N-by-3 array.');
+    end
+    if size(tubeAtoms, 2) ~= 3
+        if size(tubeAtoms, 1) == 3 && size(tubeAtoms, 2) > 3
+            tubeAtoms = tubeAtoms.';
+        else
+            error('endcapPositions:InvalidCoordinates', ...
+                'Tube atoms must be a numeric N-by-3 array.');
+        end
+    end
+    if ~isempty(tubeAtoms) && any(~isfinite(tubeAtoms(:)))
+        error('endcapPositions:InvalidCoordinates', ...
+            'Tube atom coordinates must be finite.');
+    end
+end
+
+function cap = endcapOneEnd(tubeAtoms, bondDistance, radius, direction)
+    rim = cylinderRim(tubeAtoms, bondDistance, direction);
+    if isempty(rim)
+        cap = zeros(0, 3);
+        return
+    end
+    [cap, counts] = placeCapRings(rim, bondDistance, radius, direction);
+    cap = relaxCap(rim, cap, counts, bondDistance);
+end
+
+function rim = cylinderRim(tubeAtoms, bondDistance, direction)
+% Open-end atoms: under-coordinated sites within a few bonds of this end.
+    if isempty(tubeAtoms)
+        rim = zeros(0, 3);
+        return
+    end
+
+    z = tubeAtoms(:, 3);
+    zMin = min(z);
+    zMax = max(z);
+    mid = 0.5 * (zMin + zMax);
+    window = 3 * bondDistance;
+    if direction > 0
+        band = (z >= zMax - window) & (z >= mid);
+    else
+        band = (z <= zMin + window) & (z < mid);
+    end
+
+    candidates = find(band);
+    cutoff2 = (1.25 * bondDistance) ^ 2;
+    keep = false(numel(candidates), 1);
+    for t = 1:numel(candidates)
+        delta = tubeAtoms - tubeAtoms(candidates(t), :);
+        degree = sum(sum(delta .* delta, 2) < cutoff2) - 1;
+        keep(t) = degree < 3;
+    end
+    rim = tubeAtoms(candidates(keep), :);
+end
+
+function [cap, counts] = placeCapRings(rim, bondDistance, radius, direction)
+% Concentric rings on the hemisphere, axially spaced by one bond length.
+    centerX = mean(rim(:, 1));
+    centerY = mean(rim(:, 2));
+    if direction > 0
+        zEnd = max(rim(:, 3));
+    else
+        zEnd = min(rim(:, 3));
+    end
+    phi0 = openingAngle(rim, centerX, centerY);
+
+    nRings = floor(radius / bondDistance + 1e-10);
+    cap = zeros(0, 3);
+    counts = zeros(1, 0);
+    for k = 1:nRings
+        axial = k * bondDistance;
+        rho2 = radius ^ 2 - axial ^ 2;
+        if rho2 <= 0
+            rho = 0;
+            nRing = 1;
+        else
+            rho = sqrt(rho2);
+            nRing = max(1, round((2 * pi * rho) / bondDistance));
+        end
+        stagger = mod(k, 2) * pi / nRing;
+        z = zEnd + direction * axial;
+        ring = zeros(nRing, 3);
+        for j = 1:nRing
+            phi = phi0 + stagger + (2 * pi * (j - 1)) / nRing;
+            ring(j, :) = [centerX + rho * cos(phi), ...
+                          centerY + rho * sin(phi), ...
+                          z];
+        end
+        cap = [cap; ring]; %#ok<AGROW>
+        counts(end + 1) = nRing; %#ok<AGROW>
+    end
+end
+
+function phi0 = openingAngle(points, centerX, centerY)
+    angles = atan2(points(:, 2) - centerY, points(:, 1) - centerX);
+    [~, order] = sort(angles);
+    phi0 = angles(order(1));
+end
+
+function cap = relaxCap(rim, cap, counts, bondDistance)
+% Overdamped relaxation of L = T - V. Rim rows stay fixed.
+    if isempty(cap)
+        return
+    end
+
+    nRim = size(rim, 1);
+    pos = [rim; cap];
+    centerX = mean(rim(:, 1));
+    centerY = mean(rim(:, 2));
+    phi0 = openingAngle(rim, centerX, centerY);
+    bonds = neighborBonds(pos, nRim, counts, centerX, centerY, phi0);
+
+    mobile = false(size(pos, 1), 1);
+    mobile(nRim + 1:end) = true;
+    step = 0.15;
+    gradientTol = 1e-6;
+    for iteration = 1:5000
+        [V, grad] = bondStretchEnergy(pos, bonds, bondDistance);
+        grad(~mobile, :) = 0;
+        if sqrt(sum(grad(:) .^ 2)) < gradientTol
+            break
+        end
+
+        trialStep = step;
+        accepted = false;
+        for backtrack = 1:30
+            trial = pos - trialStep * grad;
+            trial(1:nRim, :) = rim;
+            Vt = bondStretchEnergy(trial, bonds, bondDistance);
+            if Vt < V
+                pos = trial;
+                step = min(0.5, trialStep * 1.2);
+                accepted = true;
+                break
+            end
+            trialStep = trialStep * 0.5;
+        end
+        if ~accepted
+            break
+        end
+    end
+    cap = pos(nRim + 1:end, :);
+end
+
+function bonds = neighborBonds(pos, nRim, counts, centerX, centerY, phi0)
+% Same-ring neighbors, plus each atom's nearest atom on the previous ring.
+% A one-atom ring attaches to up to six evenly spaced atoms on that ring.
+    nCap = sum(counts);
+    % Circumferential pairs plus, for a one-atom ring, up to six attachments.
+    bonds = zeros(2 * nCap + 6 * numel(counts) + 2, 2);
+    nBonds = 0;
+    prev = (1:nRim).';
+    offset = nRim;
+    for ring = 1:numel(counts)
+        nThis = counts(ring);
+        this = offset + (1:nThis).';
+        if nThis >= 2
+            for t = 1:nThis
+                nxt = this(mod(t, nThis) + 1);
+                nBonds = nBonds + 1;
+                pair = sort([this(t), nxt]);
+                bonds(nBonds, :) = pair;
+            end
+        end
+        if nThis == 1
+            nAttach = min(6, numel(prev));
+            rel = atan2(pos(prev, 2) - centerY, pos(prev, 1) - centerX);
+            used = false(numel(prev), 1);
+            for s = 0:(nAttach - 1)
+                target = phi0 + (2 * pi * s) / nAttach;
+                delta = atan2(sin(rel - target), cos(rel - target));
+                delta(used) = inf;
+                [~, pick] = min(abs(delta));
+                used(pick) = true;
+                nBonds = nBonds + 1;
+                bonds(nBonds, :) = sort([this(1), prev(pick)]);
+            end
+        else
+            for t = 1:nThis
+                delta = pos(prev, :) - pos(this(t), :);
+                [~, pick] = min(sum(delta .* delta, 2));
+                nBonds = nBonds + 1;
+                bonds(nBonds, :) = sort([this(t), prev(pick)]);
+            end
+        end
+        prev = this;
+        offset = offset + nThis;
+    end
+    bonds = unique(bonds(1:nBonds, :), 'rows');
+end
+
+function [V, grad] = bondStretchEnergy(pos, bonds, bondDistance)
+% V = (1/2) * sum (|ri - rj| - b)^2, grad = dV/d(position).
+    if isempty(bonds)
+        V = 0;
+        grad = zeros(size(pos));
+        return
+    end
+
+    delta = pos(bonds(:, 1), :) - pos(bonds(:, 2), :);
+    dist = sqrt(sum(delta .* delta, 2));
+    dist = max(dist, 1e-12);
+    stretch = dist - bondDistance;
+    V = 0.5 * sum(stretch .* stretch);
+
+    if nargout < 2
+        return
+    end
+    weighted = delta .* (stretch ./ dist);
+    grad = zeros(size(pos));
+    nAtoms = size(pos, 1);
+    for axis = 1:3
+        grad(:, axis) = accumarray(bonds(:, 1), weighted(:, axis), [nAtoms, 1]) ...
+            - accumarray(bonds(:, 2), weighted(:, axis), [nAtoms, 1]);
+    end
+end

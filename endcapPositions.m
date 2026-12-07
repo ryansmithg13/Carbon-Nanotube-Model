@@ -19,13 +19,15 @@ function capAtoms = endcapPositions(tubeAtoms, bondDistance, radius)
 %   s is +1 at the high-z end and -1 at the low-z end. Atoms on ring k are
 %   spaced by 2*pi/n_k and odd rings are rotated by half a spacing.
 %
-%   Those positions are then relaxed to a minimum of the nearest-neighbor
-%   bond-stretch energy. The Lagrangian of the cap is
-%       L = T - V
+%   Those positions are then relaxed on that hemisphere. The Lagrangian is
+%       L = T - V - sum_i lambda_i * ((x_i-c)^2 + (y_i-c)^2 + (z_i-z_end)^2 - R^2)
 %       V = (1/2) * sum_{neighbors} (|r_i - r_j| - b)^2
-%   with cylinder rim atoms held fixed. Relaxation integrates the overdamped
-%   Euler-Lagrange equation gamma*dr/dt = -grad(V) by backtracking gradient
-%   descent (inertia dropped, gamma absorbed into the step length).
+%   V is repulsive when a bond is shorter than b (the force pushes the pair
+%   apart) and attractive when the bond is longer. Rim atoms stay fixed.
+%   Cap atoms stay on the outward hemisphere, so the repulsion cannot be
+%   spent by collapsing the cap toward the tube axis or the end plane.
+%   The overdamped Euler-Lagrange equation is integrated by backtracking
+%   descent of the force tangent to the hemisphere.
 
     if nargin < 3
         error('endcapPositions:NotEnoughInputs', ...
@@ -70,8 +72,13 @@ function cap = endcapOneEnd(tubeAtoms, bondDistance, radius, direction)
         cap = zeros(0, 3);
         return
     end
+    if direction > 0
+        zEnd = max(rim(:, 3));
+    else
+        zEnd = min(rim(:, 3));
+    end
     [cap, counts] = placeCapRings(rim, bondDistance, radius, direction);
-    cap = relaxCap(rim, cap, counts, bondDistance);
+    cap = relaxCap(rim, cap, counts, bondDistance, radius, zEnd, direction);
 end
 
 function rim = cylinderRim(tubeAtoms, bondDistance, direction)
@@ -147,26 +154,27 @@ function phi0 = openingAngle(points, centerX, centerY)
     phi0 = angles(order(1));
 end
 
-function cap = relaxCap(rim, cap, counts, bondDistance)
-% Overdamped relaxation of L = T - V. Rim rows stay fixed.
+function cap = relaxCap(rim, cap, counts, bondDistance, radius, zEnd, direction)
+% Overdamped relaxation on the outward hemisphere. Rim rows stay fixed.
     if isempty(cap)
         return
     end
 
     nRim = size(rim, 1);
+    center = [mean(rim(:, 1)), mean(rim(:, 2)), zEnd];
     pos = [rim; cap];
-    centerX = mean(rim(:, 1));
-    centerY = mean(rim(:, 2));
-    phi0 = openingAngle(rim, centerX, centerY);
-    bonds = neighborBonds(pos, nRim, counts, centerX, centerY, phi0);
+    phi0 = openingAngle(rim, center(1), center(2));
+    bonds = neighborBonds(pos, nRim, counts, center(1), center(2), phi0);
 
     mobile = false(size(pos, 1), 1);
     mobile(nRim + 1:end) = true;
+    pos = projectOntoHemisphere(pos, mobile, center, radius, direction);
     step = 0.15;
     gradientTol = 1e-6;
     for iteration = 1:5000
         [V, grad] = bondStretchEnergy(pos, bonds, bondDistance);
         grad(~mobile, :) = 0;
+        grad = removeRadialForce(grad, pos, mobile, center);
         if sqrt(sum(grad(:) .^ 2)) < gradientTol
             break
         end
@@ -176,6 +184,7 @@ function cap = relaxCap(rim, cap, counts, bondDistance)
         for backtrack = 1:30
             trial = pos - trialStep * grad;
             trial(1:nRim, :) = rim;
+            trial = projectOntoHemisphere(trial, mobile, center, radius, direction);
             Vt = bondStretchEnergy(trial, bonds, bondDistance);
             if Vt < V
                 pos = trial;
@@ -190,6 +199,27 @@ function cap = relaxCap(rim, cap, counts, bondDistance)
         end
     end
     cap = pos(nRim + 1:end, :);
+end
+
+function pos = projectOntoHemisphere(pos, mobile, center, radius, direction)
+% Lagrange constraint: cap atoms lie on the outward hemisphere of radius R.
+    offset = pos(mobile, :) - center;
+    inward = direction * offset(:, 3) < 0;
+    offset(inward, 3) = -offset(inward, 3);
+    radial = sqrt(sum(offset .* offset, 2));
+    radial(radial < 1e-12) = 1;
+    pos(mobile, :) = center + offset .* (radius ./ radial);
+end
+
+function grad = removeRadialForce(grad, pos, mobile, center)
+% Keep only the force tangent to the hemisphere. The radial part is the
+% constraint force from the Lagrange multiplier.
+    offset = pos(mobile, :) - center;
+    radial = sqrt(sum(offset .* offset, 2));
+    radial(radial < 1e-12) = 1;
+    normal = offset ./ radial;
+    radialForce = sum(grad(mobile, :) .* normal, 2);
+    grad(mobile, :) = grad(mobile, :) - normal .* radialForce;
 end
 
 function bonds = neighborBonds(pos, nRim, counts, centerX, centerY, phi0)
@@ -240,7 +270,10 @@ function bonds = neighborBonds(pos, nRim, counts, centerX, centerY, phi0)
 end
 
 function [V, grad] = bondStretchEnergy(pos, bonds, bondDistance)
-% V = (1/2) * sum (|ri - rj| - b)^2, grad = dV/d(position).
+% V = (1/2) * sum (r_ij - b)^2.
+% stretch = r_ij - b. Descent along grad shortens a long bond. When
+% stretch is negative the bond is shorter than b, grad reverses, and
+% descent pushes the two atoms apart (repulsion).
     if isempty(bonds)
         V = 0;
         grad = zeros(size(pos));
@@ -256,6 +289,7 @@ function [V, grad] = bondStretchEnergy(pos, bonds, bondDistance)
     if nargout < 2
         return
     end
+    % Unit vector from j to i, signed by (r - b). Negative stretch is repulsion.
     weighted = delta .* (stretch ./ dist);
     grad = zeros(size(pos));
     nAtoms = size(pos, 1);

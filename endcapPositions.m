@@ -22,7 +22,11 @@ function capAtoms = endcapPositions(tubeAtoms, bondDistance, radius)
 %   that far apart, or that never gets within 1.25*b of the previous
 %   shell, is dropped.
 %   s is +1 at the high-z end and -1 at the low-z end. Atoms on ring k are
-%   spaced by 2*pi/n_k and odd rings are rotated by half a spacing.
+%   spaced by 2*pi/n_k. Each new ring is tried at both half-step rotations
+%   (right-handed and left-handed about the outward axis). Both candidates
+%   are relaxed and the one with the smaller total bond distortion
+%   sum |r_ij - b| is kept. If the last ring is more than b from the
+%   hemisphere apex, an atom is added there.
 %
 %   Those positions are then relaxed on that hemisphere. The Lagrangian is
 %       L = T - V - sum_i lambda_i * ((x_i-c)^2 + (y_i-c)^2 + (z_i-z_end)^2 - R^2)
@@ -82,8 +86,7 @@ function cap = endcapOneEnd(tubeAtoms, bondDistance, radius, direction)
     else
         zEnd = min(rim(:, 3));
     end
-    [cap, counts] = placeCapRings(rim, bondDistance, radius, direction);
-    cap = relaxCap(rim, cap, counts, bondDistance, radius, zEnd, direction);
+    cap = buildEndcap(rim, bondDistance, radius, direction, zEnd);
 end
 
 function rim = cylinderRim(tubeAtoms, bondDistance, direction)
@@ -115,23 +118,67 @@ function rim = cylinderRim(tubeAtoms, bondDistance, direction)
     rim = tubeAtoms(candidates(keep), :);
 end
 
-function [cap, counts] = placeCapRings(rim, bondDistance, radius, direction)
-% Concentric rings on the hemisphere, axially spaced by one bond length.
+function cap = buildEndcap(rim, bondDistance, radius, direction, zEnd)
+% Place rings one at a time. Each ring is tried right-handed and
+% left-handed by half its angular step; the relaxed cap with less total
+% bond distortion is kept. An apex atom is added when the last ring is
+% farther than b from the pole.
     centerX = mean(rim(:, 1));
     centerY = mean(rim(:, 2));
-    if direction > 0
-        zEnd = max(rim(:, 3));
-    else
-        zEnd = min(rim(:, 3));
-    end
     phi0 = openingAngle(rim, centerX, centerY);
+    [axials, rhos, ns] = planCapRings(radius, bondDistance);
+    nRings = numel(ns);
+    useApex = false;
+    apexDist = 0;
+    if nRings > 0
+        apexDist = hypot(rhos(end), radius - axials(end));
+        useApex = apexDist > bondDistance;
+    end
 
-    nRings = floor(radius / bondDistance + 1e-10);
+    chosen = ones(1, nRings);
     cap = zeros(0, 3);
-    counts = zeros(1, 0);
+    labels = cell(1, nRings);
+    for k = 1:nRings
+        bestDistortion = inf;
+        bestSign = 1;
+        bestCap = zeros(0, 3);
+        for sign = [1, -1]
+            trial = chosen;
+            trial(k) = sign;
+            includeApex = useApex && (k == nRings);
+            [cap0, counts] = placeSignedRings(centerX, centerY, zEnd, ...
+                direction, phi0, axials, rhos, ns, trial(1:k), includeApex, radius);
+            [capR, distortion] = relaxCap(rim, cap0, counts, bondDistance, ...
+                radius, zEnd, direction);
+            if distortion < bestDistortion
+                bestDistortion = distortion;
+                bestSign = sign;
+                bestCap = capR;
+            end
+        end
+        chosen(k) = bestSign;
+        cap = bestCap;
+        if bestSign > 0
+            labels{k} = 'right';
+        else
+            labels{k} = 'left';
+        end
+    end
+    if nRings == 0
+        cap = zeros(0, 3);
+    end
+    fprintf('endcap direction=%+d apex=%d apexDist=%.4f rings=%d choice=%s\n', ...
+        direction, useApex, apexDist, nRings, strjoin(labels, ','));
+end
+
+function [axials, rhos, ns] = planCapRings(radius, bondDistance)
+    nPlan = floor(radius / bondDistance + 1e-10);
+    axials = zeros(1, 0);
+    rhos = zeros(1, 0);
+    ns = zeros(1, 0);
     prevRho = radius;
     prevAxial = 0;
-    for k = 1:nRings
+    for k = 1:nPlan
         axial = k * bondDistance;
         rho2 = radius ^ 2 - axial ^ 2;
         if rho2 <= 0
@@ -143,19 +190,39 @@ function [cap, counts] = placeCapRings(rim, bondDistance, radius, direction)
         if nRing < 2
             continue
         end
+        axials(end + 1) = axial; %#ok<AGROW>
+        rhos(end + 1) = rho; %#ok<AGROW>
+        ns(end + 1) = nRing; %#ok<AGROW>
         prevRho = rho;
         prevAxial = axial;
-        stagger = mod(k, 2) * pi / nRing;
-        z = zEnd + direction * axial;
-        ring = zeros(nRing, 3);
-        for j = 1:nRing
-            phi = phi0 + stagger + (2 * pi * (j - 1)) / nRing;
-            ring(j, :) = [centerX + rho * cos(phi), ...
-                          centerY + rho * sin(phi), ...
+    end
+end
+
+function [cap, counts] = placeSignedRings(centerX, centerY, zEnd, direction, ...
+        phi0, axials, rhos, ns, signs, useApex, radius)
+    prevPhi = phi0;
+    cap = zeros(0, 3);
+    counts = zeros(1, 0);
+    for k = 1:numel(signs)
+        halfStep = pi / ns(k);
+        % +1 is right-handed about the outward tube axis.
+        delta = signs(k) * direction * halfStep;
+        phi = prevPhi + delta;
+        z = zEnd + direction * axials(k);
+        ring = zeros(ns(k), 3);
+        for j = 1:ns(k)
+            ang = phi + (2 * pi * (j - 1)) / ns(k);
+            ring(j, :) = [centerX + rhos(k) * cos(ang), ...
+                          centerY + rhos(k) * sin(ang), ...
                           z];
         end
         cap = [cap; ring]; %#ok<AGROW>
-        counts(end + 1) = nRing; %#ok<AGROW>
+        counts(end + 1) = ns(k); %#ok<AGROW>
+        prevPhi = phi;
+    end
+    if useApex
+        cap(end + 1, :) = [centerX, centerY, zEnd + direction * radius]; %#ok<AGROW>
+        counts(end + 1) = 1; %#ok<AGROW>
     end
 end
 
@@ -211,8 +278,10 @@ function phi0 = openingAngle(points, centerX, centerY)
     phi0 = angles(order(1));
 end
 
-function cap = relaxCap(rim, cap, counts, bondDistance, radius, zEnd, direction)
+function [cap, distortion] = relaxCap(rim, cap, counts, bondDistance, radius, zEnd, direction)
 % Overdamped relaxation on the outward hemisphere. Rim rows stay fixed.
+% distortion is the total bond distortion sum |r_ij - b| after relaxation.
+    distortion = 0;
     if isempty(cap)
         return
     end
@@ -256,6 +325,17 @@ function cap = relaxCap(rim, cap, counts, bondDistance, radius, zEnd, direction)
         end
     end
     cap = pos(nRim + 1:end, :);
+    distortion = totalBondDistortion(pos, bonds, bondDistance);
+end
+
+function distortion = totalBondDistortion(pos, bonds, bondDistance)
+    if isempty(bonds)
+        distortion = 0;
+        return
+    end
+    delta = pos(bonds(:, 1), :) - pos(bonds(:, 2), :);
+    dist = sqrt(sum(delta .* delta, 2));
+    distortion = sum(abs(dist - bondDistance));
 end
 
 function pos = projectOntoHemisphere(pos, mobile, center, radius, direction)
